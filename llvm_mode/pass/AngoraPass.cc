@@ -289,10 +289,15 @@ void AngoraLLVMPass::initVariables(Module &M) {
   NoSanMetaId = C.getMDKindID("nosanitize");
   NoneMetaNode = MDNode::get(C, None);
 
-  AngoraContext =
-      new GlobalVariable(M, Int32Ty, false, GlobalValue::CommonLinkage,
-                         ConstantInt::get(Int32Ty, 0), "__angora_context", 0,
-                         GlobalVariable::GeneralDynamicTLSModel, 0, false);
+  // AngoraRtnPass (EP_ModuleOptimizerEarly, below) may have created this
+  // global already -- creating a second one would silently rename it to
+  // "__angora_context.1", which the runtime never defines.
+  AngoraContext = M.getNamedGlobal("__angora_context");
+  if (!AngoraContext)
+    AngoraContext =
+        new GlobalVariable(M, Int32Ty, false, GlobalValue::CommonLinkage,
+                           ConstantInt::get(Int32Ty, 0), "__angora_context", 0,
+                           GlobalVariable::GeneralDynamicTLSModel, 0, false);
 
   AngoraCallSite =
       new GlobalVariable(M, Int32Ty, false, GlobalValue::CommonLinkage,
@@ -952,6 +957,207 @@ bool AngoraLLVMPass::runOnModule(Module &M) {
 
   return true;
 }
+
+// ===== AngoraRtnPass: cmplog-RTN-style capture for custom two-pointer calls.
+//
+// visitCompareFunc only instruments calls named in exploitation_list.txt
+// (cmpfn), so a target's OWN comparator (pcap_strcasecmp, xmlStrEqual, any
+// static `while (*a++ == *b++)` helper) never gets its operand strings
+// captured whole: its per-char ICmps expose one character per execution,
+// which the depot rightly drops as isolated 1-byte noise. This pass hooks
+// every direct call whose first two arguments are i8* with
+// __angora_trace_rtn_tt; the runtime side (runtime/src/track.rs) keeps the
+// pair only when exactly one side is tainted and the untainted side reads as
+// printable text, so unknown non-comparator calls cost one label read and
+// store nothing.
+//
+// Registered at EP_ModuleOptimizerEarly, NOT EP_OptimizerLast like the main
+// pass: track builds compile at -O3 and small static comparators are exactly
+// what the inliner eats first -- after inlining there is no call left to
+// hook. The inserted hook call itself survives its callee being inlined, and
+// the later DFSan pass turns it into the __dfsw_ variant (angora_abilist:
+// custom) that receives the argument labels.
+class AngoraRtnPass : public ModulePass {
+public:
+  static char ID;
+  AngoraRtnPass() : ModulePass(ID) {}
+  bool runOnModule(Module &M) override;
+
+private:
+  u32 ModId;
+  u32 RtnRandSeed;
+  DenseSet<u32> UniqCidSet;
+  std::ofstream map_file;
+  AngoraABIList ExploitList;
+
+  u32 nextRand() {
+    RtnRandSeed = RtnRandSeed * 1103515245 + 12345;
+    return (u32)RtnRandSeed;
+  }
+
+  // Same site-id scheme as AngoraLLVMPass::getInstructionId, so the ids are
+  // stable across fast/track builds; collisions with the main pass's ids are
+  // possible but no worse than its own existing duplicate-location ids.
+  u32 callSiteId(Instruction *Inst) {
+    u32 h = 0;
+    DILocation *Loc = Inst->getDebugLoc();
+    if (Loc) {
+      h = (Loc->getColumn() * 33 + Loc->getLine()) * 33 + ModId;
+    } else {
+      h = nextRand();
+    }
+    while (UniqCidSet.count(h) > 0)
+      h = h * 3 + 1;
+    UniqCidSet.insert(h);
+
+    if (map_file.is_open()) {
+      std::string filename, directory;
+      u32 line = 0, col = 0;
+      if (Loc) {
+        filename = cast<DIScope>(Loc->getScope())->getFilename().str();
+        directory = cast<DIScope>(Loc->getScope())->getDirectory().str();
+        line = Loc->getLine();
+        col = Loc->getColumn();
+      }
+      Function *F = Inst->getFunction();
+      map_file << h << "\t" << Inst->getModule()->getModuleIdentifier() << "\t"
+               << directory << "\t" << filename << "\t" << line << "\t" << col
+               << "\t" << (F ? F->getName().str() : "") << "\t" << "RtnFn\n";
+      map_file.flush();
+    }
+    return h;
+  }
+
+  // Calls whose untainted pointer is not a comparison operand: copies,
+  // formatting, allocation, IO. The runtime's printable check already drops
+  // most of their records; skipping them here keeps the track binary from
+  // paying a hook on every hot copy loop.
+  static bool nameLooksUnreusable(StringRef name) {
+    static const char *kSkip[] = {
+        "cpy",   "copy",   "cat",    "move",  "alloc", "free",
+        "print", "scanf",  "append", "write", "read",  "clone",
+        "insert", "push",  "assign", "dup",   "emplace", "construct"};
+    std::string lower = name.lower();
+    for (const char *s : kSkip)
+      if (lower.find(s) != std::string::npos)
+        return true;
+    return false;
+  }
+};
+
+char AngoraRtnPass::ID = 0;
+
+bool AngoraRtnPass::runOnModule(Module &M) {
+  if (!TrackMode || DFSanMode)
+    return false;
+
+  LLVMContext &C = M.getContext();
+  Type *VoidTy = Type::getVoidTy(C);
+  IntegerType *Int8Ty = IntegerType::getInt8Ty(C);
+  IntegerType *Int32Ty = IntegerType::getInt32Ty(C);
+  Type *Int8PtrTy = PointerType::getUnqual(Int8Ty);
+
+  ModId = hashName(M.getModuleIdentifier());
+  RtnRandSeed = ModId * 2654435761u + 17;
+
+  unsigned NoSanMetaId = C.getMDKindID("nosanitize");
+  MDNode *NoneMetaNode = MDNode::get(C, None);
+
+  // Shared with (and reused by) the main pass's initVariables.
+  GlobalVariable *ContextGV = M.getNamedGlobal("__angora_context");
+  if (!ContextGV)
+    ContextGV =
+        new GlobalVariable(M, Int32Ty, false, GlobalValue::CommonLinkage,
+                           ConstantInt::get(Int32Ty, 0), "__angora_context", 0,
+                           GlobalVariable::GeneralDynamicTLSModel, 0, false);
+
+  FunctionCallee TraceRtnTT = M.getOrInsertFunction(
+      "__angora_trace_rtn_tt",
+      FunctionType::get(VoidTy, {Int32Ty, Int32Ty, Int8PtrTy, Int8PtrTy},
+                        false));
+
+  std::vector<std::string> AllExploitListFiles;
+  AllExploitListFiles.insert(AllExploitListFiles.end(),
+                             ClExploitListFiles.begin(),
+                             ClExploitListFiles.end());
+  ExploitList.set(SpecialCaseList::createOrDie(AllExploitListFiles,
+                                               *vfs::getRealFileSystem()));
+
+  std::string log_dir = "/angora";
+  const char *env_log_dir = getenv("ANGORA_PASS_LOG_DIR");
+  if (env_log_dir)
+    log_dir = std::string(env_log_dir);
+  map_file.open(log_dir + "/cmpid_track.map", std::ios::out | std::ios::app);
+
+  auto isI8Ptr = [](Type *T) {
+    auto *PT = dyn_cast<PointerType>(T);
+    return PT && PT->getElementType()->isIntegerTy(8);
+  };
+
+  std::vector<CallInst *> candidates;
+  for (auto &F : M) {
+    if (F.isDeclaration())
+      continue;
+    for (auto &BB : F) {
+      for (auto &Inst : BB) {
+        CallInst *CI = dyn_cast<CallInst>(&Inst);
+        if (!CI)
+          continue;
+        Function *Callee = CI->getCalledFunction();
+        if (!Callee || Callee->isIntrinsic() || Callee->isVarArg() ||
+            CI->getNumArgOperands() < 2)
+          continue;
+        StringRef name = Callee->getName();
+        if (name.startswith("__") || name.startswith("llvm.") ||
+            name.startswith("dfs$") || name.startswith("asan.") ||
+            name.startswith("angora") || name.startswith("_Znw") ||
+            name.startswith("_Zdl"))
+          continue;
+        // exploitation_list cmpfn entries keep their richer handling
+        // (visitCompareFunc passes the explicit size argument).
+        if (ExploitList.isIn(*CI, CompareFuncCat))
+          continue;
+        if (nameLooksUnreusable(name))
+          continue;
+        if (!isI8Ptr(CI->getArgOperand(0)->getType()) ||
+            !isI8Ptr(CI->getArgOperand(1)->getType()))
+          continue;
+        candidates.push_back(CI);
+      }
+    }
+  }
+
+  for (CallInst *CI : candidates) {
+    IRBuilder<> IRB(CI);
+    u32 cid = callSiteId(CI);
+    LoadInst *Ctx = IRB.CreateLoad(ContextGV);
+    Ctx->setMetadata(NoSanMetaId, NoneMetaNode);
+    CallInst *Proxy = IRB.CreateCall(
+        TraceRtnTT, {ConstantInt::get(Int32Ty, cid), Ctx, CI->getArgOperand(0),
+                     CI->getArgOperand(1)});
+    Proxy->setMetadata(NoSanMetaId, NoneMetaNode);
+  }
+
+  if (map_file.is_open())
+    map_file.close();
+
+  return !candidates.empty();
+}
+
+static void registerAngoraRtnPass(const PassManagerBuilder &,
+                                  legacy::PassManagerBase &PM) {
+  PM.add(new AngoraRtnPass());
+}
+
+static RegisterPass<AngoraRtnPass> XR("angora_rtn_pass", "Angora RTN Pass",
+                                      false, false);
+
+static RegisterStandardPasses
+    RegisterAngoraRtnPass(PassManagerBuilder::EP_ModuleOptimizerEarly,
+                          registerAngoraRtnPass);
+static RegisterStandardPasses
+    RegisterAngoraRtnPass0(PassManagerBuilder::EP_EnabledOnOptLevel0,
+                           registerAngoraRtnPass);
 
 static void registerAngoraLLVMPass(const PassManagerBuilder &,
                                    legacy::PassManagerBase &PM) {

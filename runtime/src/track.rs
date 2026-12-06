@@ -205,6 +205,87 @@ pub extern "C" fn __dfsw___angora_trace_fn_tt(
 }
 
 #[no_mangle]
+pub extern "C" fn __angora_trace_rtn_tt(_a: u32, _b: u32, _c: *mut i8, _d: *mut i8) {
+    panic!("Forbid calling __angora_trace_rtn_tt directly");
+}
+
+// Auto-instrumented two-pointer calls (AngoraRtnPass): cmplog-RTN-style whole
+// string capture for CUSTOM comparators (pcap_strcasecmp, xmlStrEqual, ...),
+// which per-char ICmp tracking can never harvest whole -- one execution of a
+// mismatching input only ever exposes each keyword's first character. Unlike
+// __dfsw___angora_trace_fn_tt above (exploitation_list cmpfn entries, KNOWN
+// comparators), nothing guarantees these two pointers are strings, so stay
+// conservative: bounded strnlen, exactly one side tainted, and the untainted
+// (magic) side must read as printable text.
+const RTN_STRNLEN_CAP: usize = 64;
+
+#[no_mangle]
+pub extern "C" fn __dfsw___angora_trace_rtn_tt(
+    cmpid: u32,
+    context: u32,
+    parg1: *mut i8,
+    parg2: *mut i8,
+    _l0: DfsanLabel,
+    _l1: DfsanLabel,
+    _l2: DfsanLabel,
+    _l3: DfsanLabel,
+) {
+    if parg1.is_null() || parg2.is_null() {
+        return;
+    }
+    let arglen1 = unsafe { libc::strnlen(parg1, RTN_STRNLEN_CAP) };
+    let arglen2 = unsafe { libc::strnlen(parg2, RTN_STRNLEN_CAP) };
+    if arglen1 == 0 || arglen2 == 0 {
+        return;
+    }
+    let lb1 = unsafe { dfsan_read_label(parg1, arglen1) };
+    let lb2 = unsafe { dfsan_read_label(parg2, arglen2) };
+    if (lb1 == 0) == (lb2 == 0) {
+        // both or neither side tainted: no (input offsets -> constant) pair
+        return;
+    }
+    let (magic_ptr, magic_len) = if lb1 == 0 {
+        (parg1, arglen1)
+    } else {
+        (parg2, arglen2)
+    };
+    let magic = unsafe { slice::from_raw_parts(magic_ptr as *const u8, magic_len) };
+    if magic_len < 2 || !magic.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+        return;
+    }
+
+    let arg1 = unsafe { slice::from_raw_parts(parg1 as *const u8, arglen1) }.to_vec();
+    let arg2 = unsafe { slice::from_raw_parts(parg2 as *const u8, arglen2) }.to_vec();
+
+    let mut cond = CondStmtBase {
+        cmpid,
+        context,
+        order: 0,
+        belong: 0,
+        condition: defs::COND_FALSE_ST,
+        level: 0,
+        op: defs::COND_FN_OP,
+        size: 0,
+        lb1: 0,
+        lb2: 0,
+        arg1: 0,
+        arg2: 0,
+    };
+    if lb1 > 0 {
+        cond.lb1 = lb1;
+        cond.size = arglen2 as u32;
+    } else {
+        cond.lb2 = lb2;
+        cond.size = arglen1 as u32;
+    }
+    let mut lcl = LC.lock().expect("Could not lock LC.");
+    if let Some(ref mut lc) = *lcl {
+        lc.save(cond);
+        lc.save_magic_bytes((arg1, arg2));
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn __angora_trace_exploit_val_tt(_a: u32, _b: u32, _c: u32, _d: u32, _e: u64) {
     panic!("Forbid calling __angora_trace_exploit_val_tt directly");
 }
