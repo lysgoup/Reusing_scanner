@@ -370,6 +370,40 @@ pub fn extract_magic_and_tainted(cond: &CondStmt, buf: &Vec<u8>) -> Option<(Vec<
     Some((magic, actual_bytes))
 }
 
+// FN_OP only: like extract_magic_and_tainted, but returns the untainted
+// operand WHOLE rather than its tainted-length prefix, and accepts a tainted
+// side longer OR shorter than the magic. The untransformed check is the same:
+// the runtime-captured tainted operand must equal the input bytes at the
+// cond's offsets. Used by add_magic_byte_records to store full keywords
+// ("proto-cksum", not "pr") with the cond's span extended to match.
+fn extract_magic_and_tainted_whole(
+    cond: &CondStmt,
+    buf: &Vec<u8>,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    if cond.base.op != defs::COND_FN_OP
+        || cond.offsets.is_empty()
+        || cond.variables.is_empty()
+    {
+        return None;
+    }
+    let actual_bytes: Vec<u8> = extract_value_from_label(&cond.offsets, buf)
+        .into_iter()
+        .flatten()
+        .collect();
+    if actual_bytes.is_empty() {
+        return None;
+    }
+    let natural_magic_len = (cond.base.size as usize).min(cond.variables.len());
+    if natural_magic_len == 0 {
+        return None;
+    }
+    let tainted_captured = cond.variables.get(natural_magic_len..)?;
+    if tainted_captured != actual_bytes.as_slice() {
+        return None;
+    }
+    Some((cond.variables[..natural_magic_len].to_vec(), actual_bytes))
+}
+
 // Handle every magic-byte cond from ONE input's whole cond_stmts batch.
 //
 // A single tainted byte often isn't compared all at once (memcmp of a whole
@@ -419,6 +453,42 @@ pub fn add_magic_byte_records(
                 .or_insert_with(Vec::new)
                 .push(cond);
             continue;
+        }
+
+        // FN_OP first: keep the untainted operand WHOLE. A string compare
+        // against "proto-cksum" that mismatches on a 2-byte token used to
+        // store just "pr" (the tainted-length prefix); storing the full
+        // keyword, with this cond's span EXTENDED to the keyword's length
+        // from the token's start, gives the fuzzer a pattern-[11] set at the
+        // token position -- the write that actually opens the branch. The
+        // extended span is filed in stored_spans, so the .dtaint carries it
+        // as the cond's group span, which the fuzzer prefers over the labels.
+        if cond.base.op == defs::COND_FN_OP {
+            if let Some((magic, tainted)) =
+                extract_magic_and_tainted_whole(cond, buf)
+            {
+                let merged = merge_continuous_segments(&cond.offsets);
+                let m_len = magic.len() as u32;
+                if merged.len() == 1
+                    && m_len >= 2
+                    && merged[0].begin + m_len <= buf.len() as u32
+                {
+                    let seg = TagSeg {
+                        sign: merged[0].sign,
+                        begin: merged[0].begin,
+                        end: merged[0].begin + m_len,
+                    };
+                    let key =
+                        (cond.base.cmpid, cond.base.context, cond.base.order);
+                    stored_spans.insert(key, seg);
+                    insert_magic_byte_value(vec![m_len], magic, tainted,
+                                            cond.base.cmpid, cond.base.context,
+                                            cond.base.order, vec![seg]);
+                    continue;
+                }
+            }
+            // a multi-segment site, or a keyword that would run past the
+            // input's end: fall through to the prefix behavior below
         }
 
         let pattern = extract_pattern_merged(&cond.offsets);
