@@ -166,6 +166,11 @@ fn write_value_pool(path: &Path, origin_path: &Path) -> io::Result<(usize, usize
                 continue;
             }
             let g = &rec.origin;
+            // A magic from a site whose "constant" never repeats (a temp
+            // path, a per-run cookie) is noise, not a reusable value.
+            if g.kind == "magic" && depot::magic_site_is_unstable(rec.cmpid) {
+                continue;
+            }
             // The labels' ranges come one per tag; adjoining ones make up one
             // segment, so join them and there is one range per segment.
             let mut ranges: Vec<(u32, u32)> = vec![];

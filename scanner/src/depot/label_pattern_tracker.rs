@@ -239,6 +239,38 @@ fn pool_insert(pool: &mut MagicBytePool, value: Vec<u8>, cmpid: u32) {
     }
 }
 
+// An FN_OP site whose "constant" side never repeats is not comparing against
+// a constant: a temp-file path, a timestamp, a per-run cookie. A genuine
+// keyword table shows a CLOSED set of magics however often the site fires
+// (libpcap's str2tok: 1,652 observations, ~150 distinct keywords), while
+// libpcap's dump-path compare produced one fresh /tmp/libpcap_fuzz_both.XXXXXX
+// per seed -- 4,115 junk pool entries. Flag a site once its distinct magics
+// exceed the cap AND most observations brought a new one; the dump filters
+// its magic records out (see bin/taint_scan.rs).
+const MAGIC_SITE_MAX_DISTINCT: usize = 32;
+lazy_static! {
+    static ref MAGIC_SITE_STATS: Mutex<HashMap<u32, (u32, HashSet<u64>)>> =
+        Mutex::new(HashMap::new());
+}
+
+fn note_magic_site(cmpid: u32, magic: &[u8]) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    magic.hash(&mut h);
+    let mut stats = MAGIC_SITE_STATS.lock().unwrap();
+    let entry = stats.entry(cmpid).or_insert_with(|| (0, HashSet::new()));
+    entry.0 += 1;
+    entry.1.insert(h.finish());
+}
+
+pub fn magic_site_is_unstable(cmpid: u32) -> bool {
+    let stats = MAGIC_SITE_STATS.lock().unwrap();
+    stats.get(&cmpid).map_or(false, |(attempts, distinct)| {
+        distinct.len() > MAGIC_SITE_MAX_DISTINCT
+            && distinct.len() * 2 > *attempts as usize
+    })
+}
+
 fn insert_magic_byte_value(pattern: LabelPattern, magic: Vec<u8>, tainted: Vec<u8>, cmpid: u32,
                            context: u32, order: u32, offsets: Vec<TagSeg>) {
     // known loop-counter cmpids skip LABEL_PATTERN_MAP entirely -- flagged by
@@ -467,6 +499,7 @@ pub fn add_magic_byte_records(
             if let Some((magic, tainted)) =
                 extract_magic_and_tainted_whole(cond, buf)
             {
+                note_magic_site(cond.base.cmpid, &magic);
                 let merged = merge_continuous_segments(&cond.offsets);
                 let m_len = magic.len() as u32;
                 if merged.len() == 1
@@ -499,6 +532,9 @@ pub fn add_magic_byte_records(
         }
 
         if let Some((magic, tainted)) = extract_magic_and_tainted(cond, buf) {
+            if cond.base.op == defs::COND_FN_OP {
+                note_magic_site(cond.base.cmpid, &magic);
+            }
             let offsets = merge_continuous_segments(&cond.offsets);
             insert_magic_byte_value(pattern, magic, tainted, cond.base.cmpid,
                                     cond.base.context, cond.base.order, offsets);

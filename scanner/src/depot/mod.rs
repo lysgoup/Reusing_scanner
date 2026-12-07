@@ -10,6 +10,7 @@ pub use self::{depot::Depot, file::*, sync::*};
 pub use self::label_pattern_tracker::{
   add_cond_to_pattern_map,
   add_magic_byte_records,
+  magic_site_is_unstable,
   print_stats as print_pattern_stats,
   save_to_text,
   save_loop_counter_map_to_text,
