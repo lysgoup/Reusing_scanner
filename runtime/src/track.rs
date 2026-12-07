@@ -218,6 +218,17 @@ pub extern "C" fn __angora_trace_rtn_tt(_a: u32, _b: u32, _c: *mut i8, _d: *mut 
 // conservative: bounded strnlen, exactly one side tainted, and the untainted
 // (magic) side must read as printable text.
 const RTN_STRNLEN_CAP: usize = 64;
+// Per-execution record budget per RTN site. A tainted comparison inside a
+// parse loop (xmlStrEqual against every element name of a document) can fire
+// thousands of times per run; past this many records the site has shown
+// everything a one-shot scan can use. The map starts empty in every
+// execution: the forkserver parent never runs hooks, so the fork snapshot
+// carries an empty map.
+const RTN_MAX_HITS_PER_EXEC: u32 = 256;
+lazy_static! {
+    static ref RTN_HITS: Mutex<std::collections::HashMap<u32, u32>> =
+        Mutex::new(std::collections::HashMap::new());
+}
 
 #[no_mangle]
 pub extern "C" fn __dfsw___angora_trace_rtn_tt(
@@ -232,6 +243,26 @@ pub extern "C" fn __dfsw___angora_trace_rtn_tt(
 ) {
     if parg1.is_null() || parg2.is_null() {
         return;
+    }
+    // Hot-path gate, BEFORE any strnlen or full-width label read: comparator
+    // helpers of string-heavy targets run millions of times per execution,
+    // almost always over two untainted strings, and the full hook turned a
+    // ~1-minute libxml2 track run into tens of minutes. One shadow byte per
+    // side rejects those calls. (A tainted string whose FIRST byte happens to
+    // be untainted is missed -- accepted, the per-char ICmp path still sees
+    // it.)
+    let head1 = unsafe { dfsan_read_label(parg1, 1) };
+    let head2 = unsafe { dfsan_read_label(parg2, 1) };
+    if head1 == 0 && head2 == 0 {
+        return;
+    }
+    {
+        let mut hits = RTN_HITS.lock().expect("Could not lock RTN_HITS.");
+        let h = hits.entry(cmpid).or_insert(0);
+        *h += 1;
+        if *h > RTN_MAX_HITS_PER_EXEC {
+            return;
+        }
     }
     let arglen1 = unsafe { libc::strnlen(parg1, RTN_STRNLEN_CAP) };
     let arglen2 = unsafe { libc::strnlen(parg2, RTN_STRNLEN_CAP) };
