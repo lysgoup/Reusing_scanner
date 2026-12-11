@@ -14,26 +14,28 @@ pub trait SetLimit {
 
 impl SetLimit for Command {
     fn mem_limit(&mut self, size: u64) -> &mut Self {
-        if size == 0 {
-            return self;
-        }
-
+        // RLIMIT_CORE goes to 0 even when memory is left unlimited (size 0, the
+        // track run): a DFSan target that aborts -- the tag set running out of
+        // labels on libxml2's billion-laughs seed -- would otherwise dump a
+        // core of its 64 TB shadow mapping, which keeps the process in the
+        // kernel for many minutes with SIGKILL pending, so the scan's timeout
+        // kill cannot end it.
         let func = move || {
-            let size = size << 20;
-            let mem_limit: libc::rlim_t = size;
-            let r = libc::rlimit {
-                rlim_cur: mem_limit,
-                rlim_max: mem_limit,
-            };
-
             let r0 = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
 
             unsafe {
-                libc::setrlimit(libc::RLIMIT_AS, &r);
-                // libc::setrlimit(libc::RLIMIT_DATA, &r);
+                if size != 0 {
+                    let mem_limit: libc::rlim_t = size << 20;
+                    let r = libc::rlimit {
+                        rlim_cur: mem_limit,
+                        rlim_max: mem_limit,
+                    };
+                    libc::setrlimit(libc::RLIMIT_AS, &r);
+                    // libc::setrlimit(libc::RLIMIT_DATA, &r);
+                }
                 libc::setrlimit(libc::RLIMIT_CORE, &r0);
             };
 
