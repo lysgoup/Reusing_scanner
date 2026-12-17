@@ -25,6 +25,9 @@
 static int granularity = 1; // byte level
 
 extern void __angora_track_fini_rs();
+// socketpair taint queue, in dfsan_rt/dfsan/dfsan_custom.cc
+extern int __angora_sock_on_read(int fd, void *buf, ssize_t n);
+extern void __angora_sock_on_close(int fd);
 
 __attribute__((destructor(0))) void __angora_track_fini(void) {
   __angora_track_fini_rs();
@@ -134,6 +137,8 @@ FILE *__dfsw_fopen64(const char *filename, const char *mode,
 DEFAULT_VISIBILITY
 int __dfsw_close(int fd, dfsan_label fd_label, dfsan_label *ret_label) {
   int ret = close(fd);
+  if (ret == 0)
+    __angora_sock_on_close(fd);
 #ifdef DEBUG_INFO
   fprintf(stderr, "### close, fd is %d , ret is %d \n", fd, ret);
 #endif
@@ -251,6 +256,8 @@ ssize_t __dfsw_read(int fd, void *buf, size_t count, dfsan_label fd_label,
       assign_taint_labels_exf(buf, offset, ret, count, 1);
     *ret_label = __angora_get_sp_label(offset, 1);
   } else {
+    if (ret > 0)
+      __angora_sock_on_read(fd, buf, ret);
     *ret_label = 0;
   }
   return ret;

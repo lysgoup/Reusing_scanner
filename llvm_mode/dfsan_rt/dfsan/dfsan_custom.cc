@@ -35,6 +35,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -861,6 +862,127 @@ SANITIZER_INTERFACE_ATTRIBUTE int __dfsw_nanosleep(const struct timespec *req,
   return ret;
 }
 
+// Taint across a socketpair. A harness that feeds part of the input to the
+// target through a socketpair (curl_fuzzer writes each response TLV into one
+// end, curl recv()s it from the other) loses the taint in the kernel, so every
+// comparison on that data went unseen. The labels of the bytes written into
+// one end are queued on the other end, in order, and put back on the bytes
+// read from it. Only fds made by socketpair() are followed.
+static const int kSockMaxFd = 4096;
+struct SockQueue {
+  dfsan_label *labels;
+  size_t head, tail, cap;
+};
+// peer fd + 1; 0 = not a socketpair end, -1 = the peer is closed (what is
+// still queued here can be read, writes here go nowhere)
+static int sock_peer[kSockMaxFd];
+static SockQueue sock_queue[kSockMaxFd];
+static pthread_mutex_t sock_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void sock_queue_reset(int fd) {
+  free(sock_queue[fd].labels);
+  sock_queue[fd] = SockQueue{nullptr, 0, 0, 0};
+}
+
+static void sock_register_pair(int a, int b) {
+  if (a < 0 || b < 0 || a >= kSockMaxFd || b >= kSockMaxFd) return;
+  pthread_mutex_lock(&sock_mu);
+  sock_queue_reset(a);
+  sock_queue_reset(b);
+  sock_peer[a] = b + 1;
+  sock_peer[b] = a + 1;
+  pthread_mutex_unlock(&sock_mu);
+}
+
+// Bytes buf[0..n) went into fd: queue their labels on fd's peer.
+static void sock_on_send(int fd, const void *buf, ssize_t n) {
+  if (n <= 0 || fd < 0 || fd >= kSockMaxFd) return;
+  pthread_mutex_lock(&sock_mu);
+  if (sock_peer[fd] > 0) {
+    SockQueue &q = sock_queue[sock_peer[fd] - 1];
+    if (q.head > 0 && q.head == q.tail) q.head = q.tail = 0;
+    if (q.tail + n > q.cap) {
+      size_t live = q.tail - q.head;
+      if (q.head > 0) {
+        internal_memmove(q.labels, q.labels + q.head, live * sizeof(dfsan_label));
+        q.head = 0;
+        q.tail = live;
+      }
+      if (q.tail + n > q.cap) {
+        size_t cap = q.cap ? q.cap : 4096;
+        while (cap < q.tail + n) cap *= 2;
+        q.labels = (dfsan_label *)realloc(q.labels, cap * sizeof(dfsan_label));
+        q.cap = cap;
+      }
+    }
+    const char *c = (const char *)buf;
+    for (ssize_t i = 0; i < n; ++i)
+      q.labels[q.tail++] = dfsan_read_label(c + i, 1);
+  }
+  pthread_mutex_unlock(&sock_mu);
+}
+
+// Bytes buf[0..n) came out of fd: give them the queued labels (0 past the
+// queue). peek leaves the queue as it is. Returns false, touching nothing,
+// when fd is not a socketpair end.
+static bool sock_on_recv(int fd, void *buf, ssize_t n, bool peek) {
+  if (fd < 0 || fd >= kSockMaxFd) return false;
+  pthread_mutex_lock(&sock_mu);
+  bool ours = sock_peer[fd] != 0;
+  if (ours && n > 0) {
+    SockQueue &q = sock_queue[fd];
+    char *c = (char *)buf;
+    size_t at = q.head;
+    for (ssize_t i = 0; i < n; ++i) {
+      dfsan_label l = at < q.tail ? q.labels[at++] : 0;
+      dfsan_set_label(l, c + i, 1);
+    }
+    if (!peek) q.head = at;
+  }
+  pthread_mutex_unlock(&sock_mu);
+  return ours;
+}
+
+// Called by the read()/close() wrappers in external_lib/io_func.c.
+SANITIZER_INTERFACE_ATTRIBUTE int __angora_sock_on_read(int fd, void *buf,
+                                                        ssize_t n) {
+  return sock_on_recv(fd, buf, n, false);
+}
+
+SANITIZER_INTERFACE_ATTRIBUTE void __angora_sock_on_close(int fd) {
+  if (fd < 0 || fd >= kSockMaxFd) return;
+  pthread_mutex_lock(&sock_mu);
+  if (sock_peer[fd] > 0) {
+    int p = sock_peer[fd] - 1;
+    if (sock_peer[p] == fd + 1) sock_peer[p] = -1;
+  }
+  if (sock_peer[fd] != 0) {
+    sock_peer[fd] = 0;
+    sock_queue_reset(fd);
+  }
+  pthread_mutex_unlock(&sock_mu);
+}
+
+SANITIZER_INTERFACE_ATTRIBUTE ssize_t __dfsw_send(
+    int fd, const void *buf, size_t len, int flags, dfsan_label fd_label,
+    dfsan_label buf_label, dfsan_label len_label, dfsan_label flags_label,
+    dfsan_label *ret_label) {
+  ssize_t ret = send(fd, buf, len, flags);
+  sock_on_send(fd, buf, ret);
+  *ret_label = 0;
+  return ret;
+}
+
+SANITIZER_INTERFACE_ATTRIBUTE ssize_t __dfsw_recv(
+    int fd, void *buf, size_t len, int flags, dfsan_label fd_label,
+    dfsan_label buf_label, dfsan_label len_label, dfsan_label flags_label,
+    dfsan_label *ret_label) {
+  ssize_t ret = recv(fd, buf, len, flags);
+  if (ret > 0) sock_on_recv(fd, buf, ret, flags & MSG_PEEK);
+  *ret_label = 0;
+  return ret;
+}
+
 SANITIZER_INTERFACE_ATTRIBUTE int __dfsw_socketpair(
     int domain, int type, int protocol, int sv[2], dfsan_label domain_label,
     dfsan_label type_label, dfsan_label protocol_label, dfsan_label sv_label,
@@ -869,6 +991,7 @@ SANITIZER_INTERFACE_ATTRIBUTE int __dfsw_socketpair(
   *ret_label = 0;
   if (ret == 0) {
     dfsan_set_label(0, sv, sizeof(*sv) * 2);
+    sock_register_pair(sv[0], sv[1]);
   }
   return ret;
 }
@@ -904,7 +1027,9 @@ SANITIZER_INTERFACE_ATTRIBUTE int __dfsw_write(
   }
 
   *ret_label = 0;
-  return write(fd, buf, count);
+  ssize_t ret = write(fd, buf, count);
+  sock_on_send(fd, buf, ret);
+  return ret;
 }
 }  // namespace __dfsan
 
