@@ -79,14 +79,14 @@ SANITIZER_INTERFACE_ATTRIBUTE char *__dfsw_strchr(const char *s, int c,
                                                   dfsan_label c_label,
                                                   dfsan_label *ret_label) {
   for (size_t i = 0;; ++i) {
-    if (s[i] == c || s[i] == 0) {
+    if (s[i] == (char)c || s[i] == 0) {
       if (flags().strict_data_dependencies) {
         *ret_label = s_label;
       } else {
         *ret_label = dfsan_union(dfsan_read_label(s, i + 1),
                                  dfsan_union(s_label, c_label));
       }
-      return s[i] == 0 ? nullptr : const_cast<char *>(s + i);
+      return s[i] == (char)c ? const_cast<char *>(s + i) : nullptr;
     }
   }
 }
@@ -112,7 +112,7 @@ SANITIZER_INTERFACE_ATTRIBUTE int __dfsw_memcmp(const void *s1, const void *s2,
         *ret_label = dfsan_union(dfsan_read_label(cs1, i + 1),
                                  dfsan_read_label(cs2, i + 1));
       }
-      return cs1[i] - cs2[i];
+      return (unsigned char)cs1[i] - (unsigned char)cs2[i];
     }
   }
 
@@ -143,7 +143,7 @@ SANITIZER_INTERFACE_ATTRIBUTE int __dfsw_strcmp(const char *s1, const char *s2,
         *ret_label = dfsan_union(dfsan_read_label(s1, i + 1),
                                  dfsan_read_label(s2, i + 1));
       }
-      return s1[i] - s2[i];
+      return (unsigned char)s1[i] - (unsigned char)s2[i];
     }
   }
   return 0;
@@ -155,14 +155,14 @@ SANITIZER_INTERFACE_ATTRIBUTE int __dfsw_strcasecmp(const char *s1,
                                                     dfsan_label s2_label,
                                                     dfsan_label *ret_label) {
   for (size_t i = 0;; ++i) {
-    if (tolower(s1[i]) != tolower(s2[i]) || s1[i] == 0 || s2[i] == 0) {
+    if (tolower((unsigned char)s1[i]) != tolower((unsigned char)s2[i]) || s1[i] == 0 || s2[i] == 0) {
       if (flags().strict_data_dependencies) {
         *ret_label = 0;
       } else {
         *ret_label = dfsan_union(dfsan_read_label(s1, i + 1),
                                  dfsan_read_label(s2, i + 1));
       }
-      return s1[i] - s2[i];
+      return tolower((unsigned char)s1[i]) - tolower((unsigned char)s2[i]);
     }
   }
   return 0;
@@ -194,7 +194,7 @@ SANITIZER_INTERFACE_ATTRIBUTE int __dfsw_strncmp(const char *s1, const char *s2,
         *ret_label = dfsan_union(dfsan_read_label(s1, i + 1),
                                  dfsan_read_label(s2, i + 1));
       }
-      return s1[i] - s2[i];
+      return (unsigned char)s1[i] - (unsigned char)s2[i];
     }
   }
   return 0;
@@ -209,7 +209,7 @@ SANITIZER_INTERFACE_ATTRIBUTE int __dfsw_strncasecmp(
   }
 
   for (size_t i = 0;; ++i) {
-    if (tolower(s1[i]) != tolower(s2[i]) || s1[i] == 0 || s2[i] == 0 ||
+    if (tolower((unsigned char)s1[i]) != tolower((unsigned char)s2[i]) || s1[i] == 0 || s2[i] == 0 ||
         i == n - 1) {
       if (flags().strict_data_dependencies) {
         *ret_label = 0;
@@ -217,7 +217,7 @@ SANITIZER_INTERFACE_ATTRIBUTE int __dfsw_strncasecmp(
         *ret_label = dfsan_union(dfsan_read_label(s1, i + 1),
                                  dfsan_read_label(s2, i + 1));
       }
-      return s1[i] - s2[i];
+      return tolower((unsigned char)s1[i]) - tolower((unsigned char)s2[i]);
     }
   }
   return 0;
