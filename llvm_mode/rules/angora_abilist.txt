@@ -68,6 +68,8 @@ fun:fread=uninstrumented
 fun:fread=custom
 fun:fread_unlocked=uninstrumented
 fun:fread_unlocked=custom
+fun:fwrite=uninstrumented
+fun:fwrite=custom
 
 fun:fgetc=uninstrumented
 fun:fgetc=custom

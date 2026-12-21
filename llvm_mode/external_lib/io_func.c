@@ -41,6 +41,7 @@ __attribute__((destructor(0))) void __angora_track_fini(void) {
 #define remove_fuzzing_fd __angora_io_remove_fd
 #define remove_fuzzing_ffd __angora_io_remove_pfile
 
+
 static void assign_taint_labels(void *buf, long offset, size_t size) {
   for (size_t i = 0; i < size; i += granularity) {
     // start from 0
@@ -71,6 +72,131 @@ static void assign_taint_labels_exf(void *buf, long offset, size_t ret,
 
 #define IS_FUZZING_FILE(filename) strstr(filename, FUZZING_INPUT_FILE)
 #define DEFAULT_VISIBILITY __attribute__((visibility("default")))
+
+// Taint through files. A harness that writes the input to a file and has the
+// target read that file back (systemd's fuzz-link-parser: fwrite to a mkostemp
+// file, then fopen + fgetc; libpcap's fuzz_both: fwrite, then fopen + fread)
+// loses the taint on disk. fwrite records the labels of the bytes it writes,
+// per file path and offset; a FILE opened on that path for reading then gets
+// them back on fread/fgetc/getc. Only stdio and only files written by fwrite
+// in this process are followed.
+#define SHADOW_MAX 64
+struct shadow_file {
+  char *path;
+  dfsan_label *labels;
+  size_t len, cap;
+};
+static struct shadow_file shadow_files[SHADOW_MAX];
+static struct {
+  FILE *f;
+  struct shadow_file *sf;
+} shadow_readers[SHADOW_MAX];
+
+static int fd_path(int fd, char *out, size_t n) {
+  char link[64];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  ssize_t r = readlink(link, out, n - 1);
+  if (r <= 0 || out[0] != '/' || strncmp(out, "/dev/", 5) == 0 ||
+      strncmp(out, "/proc/", 6) == 0)
+    return 0;
+  out[r] = 0;
+  return 1;
+}
+
+static struct shadow_file *shadow_find(const char *path, int create) {
+  struct shadow_file *free_slot = NULL;
+  for (int i = 0; i < SHADOW_MAX; i++) {
+    if (shadow_files[i].path && strcmp(shadow_files[i].path, path) == 0)
+      return &shadow_files[i];
+    if (!shadow_files[i].path && !free_slot)
+      free_slot = &shadow_files[i];
+  }
+  if (!create || !free_slot)
+    return NULL;
+  free_slot->path = strdup(path);
+  return free_slot;
+}
+
+static void shadow_record(FILE *f, long offset, const void *buf, size_t n) {
+  char path[4096];
+  if (n == 0 || offset < 0 || !fd_path(fileno(f), path, sizeof path))
+    return;
+  struct shadow_file *sf = shadow_find(path, 1);
+  if (!sf)
+    return;
+  size_t end = (size_t)offset + n;
+  if (end > sf->cap) {
+    size_t cap = sf->cap ? sf->cap : 4096;
+    while (cap < end)
+      cap *= 2;
+    dfsan_label *l = realloc(sf->labels, cap * sizeof(dfsan_label));
+    if (!l)
+      return;
+    memset(l + sf->cap, 0, (cap - sf->cap) * sizeof(dfsan_label));
+    sf->labels = l;
+    sf->cap = cap;
+  }
+  for (size_t i = 0; i < n; i++)
+    sf->labels[offset + i] = dfsan_read_label((const char *)buf + i, 1);
+  if (end > sf->len)
+    sf->len = end;
+}
+
+// A FILE just opened on |path|: truncation resets what was recorded for it;
+// reading registers it so fread/fgetc hand the recorded labels back.
+static void shadow_on_open(FILE *f, const char *path, const char *mode) {
+  if (!f || !path)
+    return;
+  struct shadow_file *sf = shadow_find(path, 0);
+  if (!sf)
+    return;
+  if (strchr(mode, 'w'))
+    sf->len = 0;
+  if (strchr(mode, 'r') || strchr(mode, '+')) {
+    for (int i = 0; i < SHADOW_MAX; i++)
+      if (!shadow_readers[i].f) {
+        shadow_readers[i].f = f;
+        shadow_readers[i].sf = sf;
+        break;
+      }
+  }
+}
+
+static struct shadow_file *shadow_reader(FILE *f) {
+  for (int i = 0; i < SHADOW_MAX; i++)
+    if (shadow_readers[i].f == f)
+      return shadow_readers[i].sf;
+  return NULL;
+}
+
+static void shadow_on_close(FILE *f) {
+  for (int i = 0; i < SHADOW_MAX; i++)
+    if (shadow_readers[i].f == f)
+      shadow_readers[i].f = NULL;
+}
+
+static dfsan_label shadow_label_at(struct shadow_file *sf, long offset) {
+  return (offset >= 0 && (size_t)offset < sf->len) ? sf->labels[offset] : 0;
+}
+
+static void shadow_apply(struct shadow_file *sf, void *buf, long offset,
+                         size_t n) {
+  for (size_t i = 0; i < n; i++)
+    dfsan_set_label(shadow_label_at(sf, offset + (long)i), (char *)buf + i, 1);
+}
+
+DEFAULT_VISIBILITY
+size_t __dfsw_fwrite(const void *buf, size_t size, size_t count, FILE *f,
+                     dfsan_label buf_label, dfsan_label size_label,
+                     dfsan_label count_label, dfsan_label f_label,
+                     dfsan_label *ret_label) {
+  long offset = ftell(f);
+  size_t ret = fwrite(buf, size, count, f);
+  if (ret > 0)
+    shadow_record(f, offset, buf, ret * size);
+  *ret_label = 0;
+  return ret;
+}
 
 DEFAULT_VISIBILITY
 int __dfsw_open(const char *path, int oflags, dfsan_label path_label,
@@ -110,6 +236,8 @@ FILE *__dfsw_fopen(const char *filename, const char *mode, dfsan_label fn_label,
 
   if (fd && IS_FUZZING_FILE(filename)) {
     add_fuzzing_ffd(fd);
+  } else {
+    shadow_on_open(fd, filename, mode);
   }
 
   *ret_label = 0;
@@ -128,6 +256,8 @@ FILE *__dfsw_fopen64(const char *filename, const char *mode,
 
   if (fd && IS_FUZZING_FILE(filename)) {
     add_fuzzing_ffd(fd);
+  } else {
+    shadow_on_open(fd, filename, mode);
   }
 
   *ret_label = 0;
@@ -160,6 +290,8 @@ int __dfsw_fclose(FILE *fd, dfsan_label fd_label, dfsan_label *ret_label) {
   if (ret == 0 && is_fuzzing_ffd(fd)) {
     remove_fuzzing_ffd(fd);
   }
+  if (ret == 0)
+    shadow_on_close(fd);
   *ret_label = 0;
   return ret;
 }
@@ -215,6 +347,9 @@ size_t __dfsw_fread(void *buf, size_t size, size_t count, FILE *fd,
       assign_taint_labels_exf(buf, offset, ret, count, size);
     *ret_label = __angora_get_sp_label(offset, size);
   } else {
+    struct shadow_file *sf = shadow_reader(fd);
+    if (sf && ret > 0)
+      shadow_apply(sf, buf, offset, ret * size);
     *ret_label = 0;
   }
   return ret;
@@ -236,6 +371,9 @@ size_t __dfsw_fread_unlocked(void *buf, size_t size, size_t count, FILE *fd,
       assign_taint_labels_exf(buf, offset, ret, count, size);
     *ret_label = __angora_get_sp_label(offset, size);
   } else {
+    struct shadow_file *sf = shadow_reader(fd);
+    if (sf && ret > 0)
+      shadow_apply(sf, buf, offset, ret * size);
     *ret_label = 0;
   }
   return ret;
@@ -303,6 +441,11 @@ int __dfsw_fgetc(FILE *fd, dfsan_label fd_label, dfsan_label *ret_label) {
     dfsan_label l = dfsan_create_label(offset);
     *ret_label = l;
   }
+  if (c != EOF && !is_fuzzing_ffd(fd)) {
+    struct shadow_file *sf = shadow_reader(fd);
+    if (sf)
+      *ret_label = shadow_label_at(sf, offset);
+  }
   return c;
 }
 DEFAULT_VISIBILITY
@@ -317,6 +460,11 @@ int __dfsw_fgetc_unlocked(FILE *fd, dfsan_label fd_label,
   if (c != EOF && is_fuzzing_ffd(fd)) {
     dfsan_label l = dfsan_create_label(offset);
     *ret_label = l;
+  }
+  if (c != EOF && !is_fuzzing_ffd(fd)) {
+    struct shadow_file *sf = shadow_reader(fd);
+    if (sf)
+      *ret_label = shadow_label_at(sf, offset);
   }
   return c;
 }
@@ -334,6 +482,11 @@ int __dfsw__IO_getc(FILE *fd, dfsan_label fd_label, dfsan_label *ret_label) {
     dfsan_label l = dfsan_create_label(offset);
     *ret_label = l;
   }
+  if (c != EOF && !is_fuzzing_ffd(fd)) {
+    struct shadow_file *sf = shadow_reader(fd);
+    if (sf)
+      *ret_label = shadow_label_at(sf, offset);
+  }
   return c;
 }
 
@@ -349,6 +502,11 @@ int __dfsw_getc(FILE *fd, dfsan_label fd_label, dfsan_label *ret_label) {
   if (is_fuzzing_ffd(fd) && c != EOF) {
     dfsan_label l = dfsan_create_label(offset);
     *ret_label = l;
+  }
+  if (c != EOF && !is_fuzzing_ffd(fd)) {
+    struct shadow_file *sf = shadow_reader(fd);
+    if (sf)
+      *ret_label = shadow_label_at(sf, offset);
   }
   return c;
 }
