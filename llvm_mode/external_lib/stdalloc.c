@@ -6,6 +6,7 @@
 // This allows for taint propagation during realloc() calls.
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -77,13 +78,23 @@ __dfsw_calloc(size_t nmemb, size_t size, dfsan_label nmemb_label,
   return ptr;
 }
 
+// Defined below; reallocarray forwards to it.
+void *__dfsw_realloc(void *ptr, size_t size, dfsan_label ptr_label,
+                     dfsan_label size_label, dfsan_label *ret_label);
+
 __attribute__((visibility("default"))) void *
 __dfsw_reallocarray(void *ptr, size_t nmemb, size_t size, dfsan_label ptr_label,
                     dfsan_label nmemb_label, dfsan_label size_label,
                     dfsan_label *ret_label) {
-  // unimplemented
-  abort();
-  return NULL;
+  // realloc(ptr, nmemb * size) with the multiplication checked, as glibc's
+  // reallocarray does. It used to abort(), which killed every track run of a
+  // target that calls it (systemd's strv_push on its first config parse).
+  if (size != 0 && nmemb > SIZE_MAX / size) {
+    errno = ENOMEM;
+    *ret_label = 0;
+    return NULL;
+  }
+  return __dfsw_realloc(ptr, nmemb * size, ptr_label, 0, ret_label);
 }
 
 __attribute__((visibility("default"))) void *
